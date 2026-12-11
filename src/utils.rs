@@ -133,10 +133,17 @@ fn extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
     Ok(list)
 }
 
-pub fn first_extent(path: &Path) -> Option<(u64, u64)> {
+// Fragments count physical breaks, not extents: btrfs splits compressed data into 128 KiB
+// extents that usually lie back to back, so counting extents would penalize compression.
+pub fn layout(path: &Path) -> Option<(u64, u64, usize)> {
     let dev = path.metadata().ok()?.dev();
-    let physical = extents(path).ok()?.first()?.1;
-    Some((dev, physical))
+    let list = extents(path).ok()?;
+    let first = list.first()?.1;
+    let breaks = list
+        .windows(2)
+        .filter(|w| w[0].1 + w[0].2 != w[1].1)
+        .count();
+    Some((dev, first, breaks + 1))
 }
 
 pub fn already_linked(src: &Path, dest: &Path) -> bool {

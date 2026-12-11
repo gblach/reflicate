@@ -2,6 +2,7 @@ use super::utils;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
@@ -340,14 +341,25 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
     let mut failed = false;
 
     // Use the file that already shares data with the most others as the source. Otherwise those
-    // others get relinked for nothing and counted as saved.
-    let extents: Vec<_> = linkindex
+    // others get relinked for nothing and counted as saved. On a tie pick the least fragmented
+    // one, as every copy inherits the source's layout.
+    let layouts: Vec<_> = linkindex
         .iter()
-        .map(|r| utils::first_extent(&directory.join(&r.path)))
+        .map(|r| utils::layout(&directory.join(&r.path)))
         .collect();
-    let sharing =
-        |i: usize| extents[i].map_or(0, |e| extents.iter().filter(|&&o| o == Some(e)).count());
-    if let Some(best) = (0..linkindex.len()).rev().max_by_key(|&i| sharing(i)) {
+    let sharing = |i: usize| {
+        layouts[i].map_or(0, |(d, p, _)| {
+            layouts
+                .iter()
+                .filter(|o| matches!(o, Some((od, op, _)) if (*od, *op) == (d, p)))
+                .count()
+        })
+    };
+    let fragments = |i: usize| layouts[i].map_or(usize::MAX, |l| l.2);
+    if let Some(best) = (0..linkindex.len())
+        .rev()
+        .max_by_key(|&i| (sharing(i), Reverse(fragments(i))))
+    {
         linkindex.swap(0, best);
     }
 

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -215,16 +215,30 @@ fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// An O_TMPFILE file has no name, so the kernel frees it even if the program crashes.
+pub fn open_tmpfile(directory: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_TMPFILE)
+        .open(directory)
+}
+
+pub fn reflink_file(src: &fs::File, dest: &fs::File) -> io::Result<()> {
+    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn make_reflink(src: &Path, dest: &Path) -> io::Result<()> {
     // The truncate and FICLONE both update dest's mtime. Restore it so backup tools, make and the
     // index file don't see the file as changed. A dest that doesn't exist yet has none to keep.
     let mtime = dest.metadata().and_then(|m| m.modified()).ok();
     let srcfile = fs::File::open(src)?;
     let destfile = fs::File::create(dest)?;
-    let rc = unsafe { libc::ioctl(destfile.as_raw_fd(), libc::FICLONE, srcfile.as_raw_fd()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    reflink_file(&srcfile, &destfile)?;
     if let Some(mtime) = mtime {
         destfile.set_times(fs::FileTimes::new().set_modified(mtime))?;
     }

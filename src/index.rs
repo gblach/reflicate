@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,43 @@ fn file_times(metadata: &fs::Metadata) -> (i128, i128) {
     )
 }
 
+// NFS and CIFS can reflink but have no O_TMPFILE, so they get named temp files.
+fn probe_directory_named(directory: &Path, check_reflinks: bool) -> io::Result<bool> {
+    let tmpfile0 = directory.join(utils::temp_filename(".reflicate0."));
+    fs::File::create(&tmpfile0)?;
+
+    let mut reflinks = true;
+    if check_reflinks {
+        let tmpfile1 = directory.join(utils::temp_filename(".reflicate1."));
+        reflinks = utils::make_reflink(&tmpfile0, &tmpfile1).is_ok();
+        let _ = fs::remove_file(&tmpfile1);
+    }
+
+    let _ = fs::remove_file(&tmpfile0);
+    Ok(reflinks)
+}
+
+// Err means the directory is not writable, Ok(false) that it doesn't support reflinks.
+fn probe_directory(directory: &Path, check_reflinks: bool) -> io::Result<bool> {
+    let file0 = match utils::open_tmpfile(directory) {
+        Ok(file) => file,
+        // Kernels older than 3.11 report EISDIR.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR)) => {
+            return probe_directory_named(directory, check_reflinks);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !check_reflinks {
+        return Ok(true);
+    }
+
+    let Ok(file1) = utils::open_tmpfile(directory) else {
+        return Ok(false);
+    };
+    Ok(utils::reflink_file(&file0, &file1).is_ok())
+}
+
 pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
     match directory.metadata() {
         Ok(metadata) => {
@@ -65,22 +102,9 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
         }
     }
 
-    let tmpfile0 = directory.join(utils::temp_filename(".reflicate0."));
-    let tmpfile1 = directory.join(utils::temp_filename(".reflicate1."));
-
-    if fs::File::create(&tmpfile0).is_err() {
-        eprintln!(
-            "Directory {} is not writable.",
-            utils::bold(directory.to_string_lossy())
-        );
-        return false;
-    }
-
-    if !args.hardlinks {
-        let result = utils::make_reflink(&tmpfile0, &tmpfile1);
-        let _ = fs::remove_file(&tmpfile1);
-        if result.is_err() {
-            let _ = fs::remove_file(&tmpfile0);
+    match probe_directory(directory, !args.hardlinks) {
+        Ok(true) => true,
+        Ok(false) => {
             eprintln!(
                 concat!(
                     "Underlying filesystem for {}",
@@ -88,12 +112,16 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
                 ),
                 utils::bold(directory.to_string_lossy())
             );
-            return false;
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "Directory {} is not writable.",
+                utils::bold(directory.to_string_lossy())
+            );
+            false
         }
     }
-
-    let _ = fs::remove_file(&tmpfile0);
-    true
 }
 
 pub fn scandir(index: &mut Index, basedir: &Path, directory: &Path, args: &utils::Args) {

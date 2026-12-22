@@ -240,11 +240,20 @@ pub fn reflink_file(src: &fs::File, dest: &fs::File) -> io::Result<()> {
 }
 
 pub fn make_reflink(src: &Path, dest: &Path) -> io::Result<()> {
-    // The truncate and FICLONE both update dest's mtime. Restore it so backup tools, make and the
-    // index file don't see the file as changed. A dest that doesn't exist yet has none to keep.
+    // FICLONE updates dest's mtime. Restore it so backup tools, make and the index file don't see
+    // the file as changed. A dest that doesn't exist yet has none to keep.
     let mtime = dest.metadata().and_then(|m| m.modified()).ok();
     let srcfile = fs::File::open(src)?;
-    let destfile = fs::File::create(dest)?;
+    // Truncating dest would leave it empty if FICLONE fails or the program is killed before it.
+    let destfile = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dest)?;
+    // FICLONE keeps whatever dest has past the end of src.
+    if srcfile.metadata()?.len() != destfile.metadata()?.len() {
+        return Err(io::Error::other("file sizes differ"));
+    }
     reflink_file(&srcfile, &destfile)?;
     if let Some(mtime) = mtime {
         destfile.set_times(fs::FileTimes::new().set_modified(mtime))?;
@@ -279,4 +288,38 @@ pub fn make_link(src: &Path, dest: &Path, args: &Args) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // /tmp is usually tmpfs or ext4, where FICLONE fails. Where it works, dest must still end up
+    // with the same contents.
+    fn reflink_in_tmp(src_data: &str, dest_data: &str) -> (io::Result<()>, String) {
+        let src = std::env::temp_dir().join(temp_filename("reflicate-src."));
+        let dest = std::env::temp_dir().join(temp_filename("reflicate-dest."));
+        fs::write(&src, src_data).unwrap();
+        fs::write(&dest, dest_data).unwrap();
+
+        let result = make_reflink(&src, &dest);
+        let dest_after = fs::read_to_string(&dest).unwrap();
+
+        fs::remove_file(&src).unwrap();
+        fs::remove_file(&dest).unwrap();
+        (result, dest_after)
+    }
+
+    #[test]
+    fn failed_reflink_keeps_dest() {
+        let (_, dest) = reflink_in_tmp("same data", "same data");
+        assert_eq!(dest, "same data");
+    }
+
+    #[test]
+    fn reflink_refuses_different_sizes() {
+        let (result, dest) = reflink_in_tmp("short", "longer data");
+        assert!(result.is_err());
+        assert_eq!(dest, "longer data");
+    }
 }

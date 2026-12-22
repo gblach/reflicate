@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -41,11 +41,41 @@ jobs:
       - name: Test
         run: cargo test --verbose
 
+  integration:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        filesystem: [btrfs, xfs]
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Mount ${{ matrix.filesystem }} image
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs
+          truncate -s 1G "$RUNNER_TEMP/test.img"
+          mkfs.${{ matrix.filesystem }} "$RUNNER_TEMP/test.img"
+          sudo mkdir /mnt/reflicate
+          sudo mount -o loop "$RUNNER_TEMP/test.img" /mnt/reflicate
+          sudo chown "$USER" /mnt/reflicate
+
+      - name: Integration tests
+        run: cargo test --verbose --test links -- --ignored
+        env:
+          REFLICATE_TEST_DIR: /mnt/reflicate
+
   fmt:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:

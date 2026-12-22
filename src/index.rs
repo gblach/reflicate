@@ -358,17 +358,10 @@ pub fn make_file_hashes(
     pb.finish();
 }
 
-fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args) -> (u64, bool) {
-    let mut saved_bytes = 0;
-    let mut failed = false;
-
-    // Use the file that already shares data with the most others as the source. Otherwise those
-    // others get relinked for nothing and counted as saved. On a tie pick the least fragmented
-    // one, as every copy inherits the source's layout.
-    let layouts: Vec<_> = linkindex
-        .iter()
-        .map(|r| utils::layout(&directory.join(&r.path)))
-        .collect();
+// Use the file that already shares data with the most others as the source. Otherwise those
+// others get relinked for nothing and counted as saved. On a tie pick the least fragmented
+// one, as every copy inherits the source's layout.
+fn choose_source(layouts: &[Option<(u64, u64, usize)>]) -> Option<usize> {
     let sharing = |i: usize| {
         layouts[i].map_or(0, |(d, p, _)| {
             layouts
@@ -378,10 +371,20 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
         })
     };
     let fragments = |i: usize| layouts[i].map_or(usize::MAX, |l| l.2);
-    if let Some(best) = (0..linkindex.len())
+    (0..layouts.len())
         .rev()
         .max_by_key(|&i| (sharing(i), Reverse(fragments(i))))
-    {
+}
+
+fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args) -> (u64, bool) {
+    let mut saved_bytes = 0;
+    let mut failed = false;
+
+    let layouts: Vec<_> = linkindex
+        .iter()
+        .map(|r| utils::layout(&directory.join(&r.path)))
+        .collect();
+    if let Some(best) = choose_source(&layouts) {
         linkindex.swap(0, best);
     }
 
@@ -563,5 +566,187 @@ pub fn indexfile_set(cdb_w: &mut cdb2::CDBWriter, directory: &Path, index: &Inde
 
     if let Err(err) = cdb_w.add(&directory, &bincode_data) {
         eprintln!("Warning: failed to update index: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argp::FromArgs;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn args(flags: &[&str]) -> utils::Args {
+        utils::Args::from_args(&["reflicate"], flags).unwrap()
+    }
+
+    fn with_tmpdir(test: impl FnOnce(&Path)) {
+        let directory = std::env::temp_dir().join(utils::temp_filename("reflicate-test."));
+        fs::create_dir(&directory).unwrap();
+        test(&directory);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn hashed(directory: &Path, indexfile: &IndexFile, args: &utils::Args) -> Index {
+        let mut index = Index::new();
+        scandir(&mut index, directory, directory, args);
+        make_file_hashes(&mut index, directory, indexfile, args);
+        index
+    }
+
+    fn record<'a>(index: &'a Index, name: &str) -> &'a IdxRecord {
+        let mut records = index.values().flatten();
+        records.find(|r| r.path == Path::new(name)).unwrap()
+    }
+
+    fn cached(record: &IdxRecord, hash: [u8; 32]) -> IndexFile {
+        let filerecord = IdxFileRecord {
+            size: record.size,
+            mtime: record.mtime,
+            ctime: record.ctime,
+            hash: Some(hash),
+        };
+        let path = record.path.clone().into_os_string().into_vec();
+        IndexFile::from([(path, filerecord)])
+    }
+
+    #[test]
+    fn small_files_are_grouped_by_size_and_hashed() {
+        with_tmpdir(|dir| {
+            fs::create_dir(dir.join("sub")).unwrap();
+            fs::write(dir.join("a"), "same").unwrap();
+            fs::write(dir.join("sub/b"), "same").unwrap();
+            fs::write(dir.join("c"), "diff").unwrap();
+            fs::write(dir.join("d"), "longer").unwrap();
+            fs::write(dir.join("empty"), "").unwrap();
+
+            let index = hashed(dir, &IndexFile::new(), &args(&["-q"]));
+
+            assert_eq!(index.len(), 2);
+            assert_eq!(index[&4].len(), 3);
+            assert_eq!(index[&6].len(), 1);
+            let same = Some(blake3::hash(b"same").into());
+            assert_eq!(record(&index, "a").blake3, same);
+            assert_eq!(record(&index, "sub/b").blake3, same);
+            assert_eq!(
+                record(&index, "c").blake3,
+                Some(blake3::hash(b"diff").into())
+            );
+            assert_eq!(record(&index, "a").xxh3, None);
+        });
+    }
+
+    #[test]
+    fn large_files_are_hashed_only_when_their_starts_match() {
+        with_tmpdir(|dir| {
+            let data = vec![1; HEAD_SIZE as usize + 1];
+            let mut other_end = data.clone();
+            *other_end.last_mut().unwrap() = 2;
+            let mut other_start = data.clone();
+            other_start[0] = 2;
+            fs::write(dir.join("data"), &data).unwrap();
+            fs::write(dir.join("other_end"), &other_end).unwrap();
+            fs::write(dir.join("other_start"), &other_start).unwrap();
+
+            let index = hashed(dir, &IndexFile::new(), &args(&["-q"]));
+
+            let hash = |data: &[u8]| Some(blake3::hash(data).into());
+            assert_eq!(record(&index, "data").blake3, hash(&data));
+            assert_eq!(record(&index, "other_end").blake3, hash(&other_end));
+            assert_eq!(record(&index, "other_start").blake3, None);
+        });
+    }
+
+    #[test]
+    fn hardlinked_names_share_a_cached_hash() {
+        with_tmpdir(|dir| {
+            fs::write(dir.join("a"), "data").unwrap();
+            fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+            let args = args(&["-q"]);
+            let index = hashed(dir, &IndexFile::new(), &args);
+
+            // Not the real hash, so it shows up only if neither name was read again.
+            for name in ["a", "b"] {
+                let index = hashed(dir, &cached(record(&index, name), [7; 32]), &args);
+                assert_eq!(record(&index, "a").blake3, Some([7; 32]));
+                assert_eq!(record(&index, "b").blake3, Some([7; 32]));
+            }
+        });
+    }
+
+    #[test]
+    fn cached_hash_is_ignored_when_stale_or_paranoid() {
+        with_tmpdir(|dir| {
+            fs::write(dir.join("a"), "data").unwrap();
+            let real = Some(blake3::hash(b"data").into());
+            let quiet = args(&["-q"]);
+            let index = hashed(dir, &IndexFile::new(), &quiet);
+            let cache = || cached(record(&index, "a"), [7; 32]);
+
+            let changes: [fn(&mut IdxFileRecord); 3] =
+                [|r| r.size += 1, |r| r.mtime += 1, |r| r.ctime += 1];
+            for change in changes {
+                let mut stale = cache();
+                stale.values_mut().for_each(change);
+                assert_eq!(record(&hashed(dir, &stale, &quiet), "a").blake3, real);
+            }
+
+            let index = hashed(dir, &cache(), &args(&["-q", "-p"]));
+            assert_eq!(record(&index, "a").blake3, real);
+            assert_eq!(record(&index, "a").xxh3, Some(xxh3::xxh3_128(b"data")));
+        });
+    }
+
+    #[test]
+    fn index_file_round_trip() {
+        with_tmpdir(|dir| {
+            let data = dir.join("data");
+            let unhashed = OsStr::from_bytes(b"not-utf8-\xff");
+            fs::create_dir(&data).unwrap();
+            fs::write(data.join("a"), "data").unwrap();
+            fs::write(data.join(unhashed), "longer data").unwrap();
+            let args = args(&["-q"]);
+            let mut index = hashed(&data, &IndexFile::new(), &args);
+            index.get_mut(&11).unwrap()[0].blake3 = None;
+
+            let path = dir
+                .join("index.cdb")
+                .into_os_string()
+                .into_string()
+                .unwrap();
+            let (cdb_r, cdb_w) = indexfile_open(&path, &args);
+            assert!(cdb_r.is_none());
+            let mut cdb_w = cdb_w.unwrap();
+            indexfile_set(&mut cdb_w, &data, &index);
+            cdb_w.finish().unwrap();
+
+            let cdb_r = indexfile_open(&path, &args).0.unwrap();
+            let indexfile = indexfile_get(&cdb_r, &data);
+            assert_eq!(indexfile.len(), 2);
+            for r in index.values().flatten() {
+                let read = &indexfile[r.path.as_os_str().as_bytes()];
+                assert_eq!(
+                    (read.size, read.mtime, read.ctime, read.hash),
+                    (r.size, r.mtime, r.ctime, r.blake3)
+                );
+            }
+            assert!(indexfile_get(&cdb_r, dir).is_empty());
+        });
+    }
+
+    #[test]
+    fn source_shares_data_with_the_most_files() {
+        let layouts = [Some((1, 10, 1)), Some((1, 20, 5)), Some((1, 20, 5))];
+        assert_eq!(choose_source(&layouts), Some(1));
+        // The same address on another device is different data.
+        let layouts = [Some((1, 10, 5)), Some((2, 10, 5)), Some((1, 20, 1))];
+        assert_eq!(choose_source(&layouts), Some(2));
+    }
+
+    #[test]
+    fn source_is_the_least_fragmented_on_ties() {
+        let layouts = [None, Some((1, 10, 3)), Some((1, 20, 2)), Some((1, 30, 2))];
+        assert_eq!(choose_source(&layouts), Some(2));
+        assert_eq!(choose_source(&[None, None]), Some(0));
     }
 }

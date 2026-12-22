@@ -309,6 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn sizes_use_the_largest_fitting_unit() {
+        for (size, expected) in [
+            (0, "0 bytes"),
+            (1023, "1023 bytes"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            (10 << 20, "10.0 MiB"),
+            (5 << 40, "5.0 TiB"),
+            (u64::MAX, "16.0 EiB"),
+        ] {
+            assert_eq!(size_to_string(size), expected);
+        }
+    }
+
+    #[test]
+    fn temp_filenames_are_random_and_portable() {
+        let name = temp_filename(".prefix.").into_string().unwrap();
+        let suffix = name.strip_prefix(".prefix.").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+        assert_ne!(name, temp_filename(".prefix.").into_string().unwrap());
+    }
+
+    #[test]
     fn failed_reflink_keeps_dest() {
         let (_, dest) = reflink_in_tmp("same data", "same data");
         assert_eq!(dest, "same data");

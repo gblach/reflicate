@@ -178,10 +178,8 @@ pub fn already_linked(src: &Path, dest: &Path) -> bool {
 
 // Unlike FICLONE, the kernel compares the bytes itself and shares extents atomically, so dest is
 // never truncated and a file changed since hashing is left alone.
-fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
-    let srcfile = fs::File::open(src)?;
-    let destfile = fs::OpenOptions::new().write(true).open(dest)?;
-    let length = srcfile.metadata()?.len();
+pub fn dedupe_file(src: &fs::File, dest: &fs::File) -> io::Result<()> {
+    let length = src.metadata()?.len();
     let mut offset = 0;
 
     // Filesystems may dedupe less than requested per call (btrfs caps it at 16 MiB).
@@ -193,7 +191,7 @@ fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
             reserved1: 0,
             reserved2: 0,
             info: [FileDedupeRangeInfo {
-                dest_fd: destfile.as_raw_fd() as i64,
+                dest_fd: dest.as_raw_fd() as i64,
                 dest_offset: offset,
                 bytes_deduped: 0,
                 status: 0,
@@ -201,7 +199,7 @@ fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
             }],
         };
         // FIDEDUPERANGE = _IOWR(0x94, 54, struct file_dedupe_range), not exported by libc.
-        let rc = unsafe { libc::ioctl(srcfile.as_raw_fd(), 0xc0189436, &mut range) };
+        let rc = unsafe { libc::ioctl(src.as_raw_fd(), 0xc0189436, &mut range) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -222,6 +220,12 @@ fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
+    let srcfile = fs::File::open(src)?;
+    let destfile = fs::OpenOptions::new().write(true).open(dest)?;
+    dedupe_file(&srcfile, &destfile)
+}
+
 // An O_TMPFILE file has no name, so the kernel frees it even if the program crashes.
 pub fn open_tmpfile(directory: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
@@ -239,25 +243,19 @@ pub fn reflink_file(src: &fs::File, dest: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn make_reflink(src: &Path, dest: &Path) -> io::Result<()> {
+fn make_reflink(src: &Path, dest: &Path) -> io::Result<()> {
     // FICLONE updates dest's mtime. Restore it so backup tools, make and the index file don't see
-    // the file as changed. A dest that doesn't exist yet has none to keep.
-    let mtime = dest.metadata().and_then(|m| m.modified()).ok();
+    // the file as changed.
+    let mtime = dest.metadata()?.modified()?;
     let srcfile = fs::File::open(src)?;
     // Truncating dest would leave it empty if FICLONE fails or the program is killed before it.
-    let destfile = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dest)?;
+    let destfile = fs::OpenOptions::new().write(true).open(dest)?;
     // FICLONE keeps whatever dest has past the end of src.
     if srcfile.metadata()?.len() != destfile.metadata()?.len() {
         return Err(io::Error::other("file sizes differ"));
     }
     reflink_file(&srcfile, &destfile)?;
-    if let Some(mtime) = mtime {
-        destfile.set_times(fs::FileTimes::new().set_modified(mtime))?;
-    }
+    destfile.set_times(fs::FileTimes::new().set_modified(mtime))?;
     Ok(())
 }
 

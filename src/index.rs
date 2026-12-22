@@ -46,15 +46,35 @@ fn file_times(metadata: &fs::Metadata) -> (i128, i128) {
     )
 }
 
+// Uses the same operation as the linking itself, because some filesystems (e.g. NFS) can clone but
+// not dedupe.
+fn probe_reflinks(file0: &fs::File, file1: &fs::File, args: &utils::Args) -> bool {
+    if args.fast {
+        return utils::reflink_file(file0, file1).is_ok();
+    }
+    // The kernel accepts an empty dedupe range without asking the filesystem, so the files need
+    // some length. Holes provide it without using space on a full disk.
+    file0
+        .set_len(65536)
+        .and_then(|_| file1.set_len(65536))
+        .and_then(|_| utils::dedupe_file(file0, file1))
+        .is_ok()
+}
+
 // NFS and CIFS can reflink but have no O_TMPFILE, so they get named temp files.
-fn probe_directory_named(directory: &Path, check_reflinks: bool) -> io::Result<bool> {
+fn probe_directory_named(directory: &Path, args: &utils::Args) -> io::Result<bool> {
     let tmpfile0 = directory.join(utils::temp_filename(".reflicate0."));
-    fs::File::create(&tmpfile0)?;
+    let file0 = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmpfile0)?;
 
     let mut reflinks = true;
-    if check_reflinks {
+    if !args.hardlinks {
         let tmpfile1 = directory.join(utils::temp_filename(".reflicate1."));
-        reflinks = utils::make_reflink(&tmpfile0, &tmpfile1).is_ok();
+        reflinks =
+            fs::File::create_new(&tmpfile1).is_ok_and(|file1| probe_reflinks(&file0, &file1, args));
         let _ = fs::remove_file(&tmpfile1);
     }
 
@@ -62,25 +82,25 @@ fn probe_directory_named(directory: &Path, check_reflinks: bool) -> io::Result<b
     Ok(reflinks)
 }
 
-// Err means the directory is not writable, Ok(false) that it doesn't support reflinks.
-fn probe_directory(directory: &Path, check_reflinks: bool) -> io::Result<bool> {
+// Err means the directory is not writable, Ok(false) that it doesn't support the link operation.
+fn probe_directory(directory: &Path, args: &utils::Args) -> io::Result<bool> {
     let file0 = match utils::open_tmpfile(directory) {
         Ok(file) => file,
         // Kernels older than 3.11 report EISDIR.
         Err(err) if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR)) => {
-            return probe_directory_named(directory, check_reflinks);
+            return probe_directory_named(directory, args);
         }
         Err(err) => return Err(err),
     };
 
-    if !check_reflinks {
+    if args.hardlinks {
         return Ok(true);
     }
 
     let Ok(file1) = utils::open_tmpfile(directory) else {
         return Ok(false);
     };
-    Ok(utils::reflink_file(&file0, &file1).is_ok())
+    Ok(probe_reflinks(&file0, &file1, args))
 }
 
 pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
@@ -103,14 +123,16 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
         }
     }
 
-    match probe_directory(directory, !args.hardlinks) {
+    match probe_directory(directory, args) {
         Ok(true) => true,
         Ok(false) => {
+            let missing = if args.fast {
+                "reflinks."
+            } else {
+                "deduplication. If it supports reflinks, --fast may work."
+            };
             eprintln!(
-                concat!(
-                    "Underlying filesystem for {}",
-                    " does not support reflinks."
-                ),
+                "Underlying filesystem for {} does not support {missing}",
                 utils::bold(directory.to_string_lossy())
             );
             false

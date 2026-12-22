@@ -34,4 +34,22 @@ jobs:
         run: cargo check --verbose
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: >-
+          cargo clippy --all-targets
+          ${{ matrix.toolchain != 'nightly' && '-- -D warnings' || '' }}
+
+      - name: Test
+        run: cargo test --verbose
+
+  fmt:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Format
+        run: cargo fmt --check

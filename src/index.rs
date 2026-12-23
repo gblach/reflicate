@@ -137,6 +137,9 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
             );
             false
         }
+        // Reflinks only need write access to the files, so go on without knowing whether the
+        // filesystem supports them. If it doesn't, the files are left unchanged.
+        Err(err) if !args.hardlinks && err.kind() == ErrorKind::PermissionDenied => true,
         Err(_) => {
             eprintln!(
                 "Directory {} is not writable.",
@@ -575,6 +578,7 @@ mod tests {
     use argp::FromArgs;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
 
     fn args(flags: &[&str]) -> utils::Args {
         utils::Args::from_args(&["reflicate"], flags).unwrap()
@@ -608,6 +612,16 @@ mod tests {
         };
         let path = record.path.clone().into_os_string().into_vec();
         IndexFile::from([(path, filerecord)])
+    }
+
+    #[test]
+    fn read_only_directory_is_refused_only_for_hardlinks() {
+        with_tmpdir(|dir| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(scandir_checks(dir, &args(&[])));
+            assert!(scandir_checks(dir, &args(&["--fast"])));
+            assert!(!scandir_checks(dir, &args(&["--hardlinks"])));
+        });
     }
 
     #[test]

@@ -225,7 +225,12 @@ pub fn dedupe_file(src: &fs::File, dest: &fs::File) -> io::Result<()> {
 
 fn make_dedupe(src: &Path, dest: &Path) -> io::Result<()> {
     let srcfile = fs::File::open(src)?;
-    let destfile = fs::OpenOptions::new().write(true).open(dest)?;
+    // Since Linux 4.19 the owner may dedupe into a file opened read-only, which makes files without
+    // write permission work. Older kernels need write access, so try that first.
+    let destfile = fs::OpenOptions::new()
+        .write(true)
+        .open(dest)
+        .or_else(|_| fs::File::open(dest))?;
     dedupe_file(&srcfile, &destfile)
 }
 

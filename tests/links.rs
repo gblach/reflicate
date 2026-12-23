@@ -2,7 +2,7 @@
 // them, point REFLICATE_TEST_DIR at a directory on XFS or btrfs:
 // REFLICATE_TEST_DIR=/mnt/test cargo test --test links -- --ignored
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -114,5 +114,23 @@ fn hardlinks_work_without_extents() {
     let second_run = reflicate(&directory, &["--hardlinks"]);
     assert!(second_run.contains("0 bytes saved"), "{second_run}");
     assert_eq!(inode(&a), inode(&b));
+    remove_files(&a);
+}
+
+#[test]
+#[ignore = "needs REFLICATE_TEST_DIR on XFS or btrfs"]
+fn dedupe_works_on_read_only_files() {
+    let base = std::env::var_os("REFLICATE_TEST_DIR").expect("REFLICATE_TEST_DIR is not set");
+    let directory = Path::new(&base).join(format!("reflicate-readonly-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let [a, b] = ["a", "b"].map(|file| directory.join(file));
+    for file in [&a, &b] {
+        fs::write(file, data(1)).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let output = reflicate(&directory, &[]);
+    assert!(output.contains("17.0 MiB saved"), "{output}");
+    assert_eq!(extents(&a), extents(&b));
     remove_files(&a);
 }

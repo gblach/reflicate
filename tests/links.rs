@@ -97,3 +97,22 @@ fn hardlinks_share_an_inode() {
     assert_eq!(inode(&a), inode(&b));
     remove_files(&a);
 }
+
+// btrfs stores tiny files inline in its metadata, so they have no extents to compare.
+#[test]
+#[ignore = "needs REFLICATE_TEST_DIR on XFS or btrfs"]
+fn hardlinks_work_without_extents() {
+    let base = std::env::var_os("REFLICATE_TEST_DIR").expect("REFLICATE_TEST_DIR is not set");
+    let directory = Path::new(&base).join(format!("reflicate-tiny-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let [a, b] = ["a", "b"].map(|file| directory.join(file));
+    fs::write(&a, "tiny").unwrap();
+    fs::write(&b, "tiny").unwrap();
+
+    let first_run = reflicate(&directory, &["--hardlinks"]);
+    assert!(first_run.contains("4 bytes saved"), "{first_run}");
+    let second_run = reflicate(&directory, &["--hardlinks"]);
+    assert!(second_run.contains("0 bytes saved"), "{second_run}");
+    assert_eq!(inode(&a), inode(&b));
+    remove_files(&a);
+}

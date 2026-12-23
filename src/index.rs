@@ -395,7 +395,7 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
         let mut dest = PathBuf::from(directory);
         dest.push(&linkindex[i].path);
 
-        if !utils::already_linked(&src, &dest) {
+        if !utils::already_linked(&src, &dest, args) {
             match utils::make_link(&src, &dest, args) {
                 Ok(()) => {
                     saved_bytes += linkindex[0].size;

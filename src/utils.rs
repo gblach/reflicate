@@ -146,7 +146,7 @@ pub fn layout(path: &Path) -> Option<(u64, u64, usize)> {
     Some((dev, first, breaks + 1))
 }
 
-pub fn already_linked(src: &Path, dest: &Path) -> bool {
+pub fn already_linked(src: &Path, dest: &Path, args: &Args) -> bool {
     let src_metadata = match src.metadata() {
         Ok(m) => m,
         Err(err) => {
@@ -168,6 +168,9 @@ pub fn already_linked(src: &Path, dest: &Path) -> bool {
 
     if src_metadata.ino() == dest_metadata.ino() {
         return true;
+    }
+    if args.hardlinks {
+        return false;
     }
 
     match (extents(src), extents(dest)) {

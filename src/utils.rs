@@ -263,7 +263,10 @@ fn make_reflink(src: &Path, dest: &Path) -> io::Result<()> {
         return Err(io::Error::other("file sizes differ"));
     }
     reflink_file(&srcfile, &destfile)?;
-    destfile.set_times(fs::FileTimes::new().set_modified(mtime))?;
+    // Only the owner may set the mtime, but dest is already linked, so this is not a failure.
+    if let Err(err) = destfile.set_times(fs::FileTimes::new().set_modified(mtime)) {
+        eprintln!("Warning: cannot restore mtime of {}: {err}", dest.display());
+    }
     Ok(())
 }
 

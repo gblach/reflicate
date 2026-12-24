@@ -82,7 +82,8 @@ fn probe_directory_named(directory: &Path, args: &utils::Args) -> io::Result<boo
     Ok(reflinks)
 }
 
-// Err means the directory is not writable, Ok(false) that it doesn't support the link operation.
+// Err means files can't be created in the directory, Ok(false) that it doesn't support the link
+// operation.
 fn probe_directory(directory: &Path, args: &utils::Args) -> io::Result<bool> {
     let file0 = match utils::open_tmpfile(directory) {
         Ok(file) => file,
@@ -114,9 +115,9 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
                 return false;
             }
         }
-        Err(_) => {
+        Err(err) => {
             eprintln!(
-                "Directory {} does not exist.",
+                "Cannot access directory {}: {err}",
                 utils::bold(directory.to_string_lossy())
             );
             return false;
@@ -140,9 +141,9 @@ pub fn scandir_checks(directory: &Path, args: &utils::Args) -> bool {
         // Reflinks only need write access to the files, so go on without knowing whether the
         // filesystem supports them. If it doesn't, the files are left unchanged.
         Err(err) if !args.hardlinks && err.kind() == ErrorKind::PermissionDenied => true,
-        Err(_) => {
+        Err(err) => {
             eprintln!(
-                "Directory {} is not writable.",
+                "Cannot create files in directory {}: {err}",
                 utils::bold(directory.to_string_lossy())
             );
             false

@@ -154,13 +154,15 @@ pub fn unshared_bytes(path: &Path, size: u64) -> u64 {
         for extent in fiemap::Fiemap::new(fs::File::open(path)?) {
             let extent = extent?;
             if !extent.fe_flags.contains(FiemapExtentFlags::SHARED) {
-                bytes += extent.fe_length;
+                // The last extent is rounded up to a whole block, and XFS preallocates space past
+                // the end of growing files.
+                let end = size.min(extent.fe_logical + extent.fe_length);
+                bytes += end.saturating_sub(extent.fe_logical);
             }
         }
         Ok(bytes)
     };
-    // Extents are rounded up to whole blocks.
-    unshared().map_or(size, |bytes| bytes.min(size))
+    unshared().unwrap_or(size)
 }
 
 pub fn already_linked(src: &Path, dest: &Path, args: &Args) -> bool {

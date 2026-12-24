@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(FromArgs)]
 /// Deduplicate data by creating reflinks between identical files.
@@ -26,7 +26,7 @@ pub struct Args {
 
     /// store computed hashes in indexfile and use them in subsequent runs
     #[argp(option, short = 'i')]
-    pub indexfile: Option<String>,
+    pub indexfile: Option<PathBuf>,
 
     /// compute xxhash hashes in addition to blake3 hashes
     /// and do not trust precomputed hashes from indexfile
@@ -43,7 +43,7 @@ pub struct Args {
 
     /// directories to deduplicate
     #[argp(positional)]
-    pub directories: Vec<String>,
+    pub directories: Vec<PathBuf>,
 }
 
 #[repr(C)]
@@ -302,6 +302,8 @@ pub fn make_link(src: &Path, dest: &Path, args: &Args) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
     // /tmp is usually tmpfs or ext4, where FICLONE fails. Where it works, dest must still end up
     // with the same contents.
@@ -317,6 +319,14 @@ mod tests {
         fs::remove_file(&src).unwrap();
         fs::remove_file(&dest).unwrap();
         (result, dest_after)
+    }
+
+    #[test]
+    fn paths_may_be_non_utf8() {
+        let path = OsStr::from_bytes(b"\xff");
+        let args = Args::from_args(&["reflicate"], &[OsStr::new("-i"), path, path]).unwrap();
+        assert_eq!(args.indexfile.unwrap(), path);
+        assert_eq!(args.directories, [path]);
     }
 
     #[test]

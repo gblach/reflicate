@@ -459,7 +459,7 @@ pub fn mainloop(index: &mut Index, directory: &Path, args: &utils::Args) -> (u64
     (saved_bytes, failed)
 }
 
-fn cdb_validate(indexfile: &str, cdb: &cdb2::CDB) -> bool {
+fn cdb_validate(indexfile: &Path, cdb: &cdb2::CDB) -> bool {
     let mut buf = [0u8; 4];
     let header_ok = fs::File::open(indexfile)
         .and_then(|mut f| f.read_exact(&mut buf))
@@ -469,7 +469,7 @@ fn cdb_validate(indexfile: &str, cdb: &cdb2::CDB) -> bool {
 }
 
 pub fn indexfile_open(
-    indexfile: &String,
+    indexfile: &Path,
     args: &utils::Args,
 ) -> (Option<cdb2::CDB>, Option<cdb2::CDBWriter>) {
     let cdb_r = match cdb2::CDB::open(indexfile) {
@@ -477,14 +477,14 @@ pub fn indexfile_open(
         Ok(_) => {
             eprintln!(
                 "Index file {} is corrupted, ignoring cached hashes.",
-                utils::bold(indexfile)
+                utils::bold(indexfile.to_string_lossy())
             );
             None
         }
         Err(e) if e.kind() != ErrorKind::NotFound => {
             eprintln!(
                 "Index file {} is corrupted, ignoring cached hashes.",
-                utils::bold(indexfile)
+                utils::bold(indexfile.to_string_lossy())
             );
             None
         }
@@ -495,7 +495,10 @@ pub fn indexfile_open(
     if !args.dry_run {
         cdb_w = cdb2::CDBWriter::create(indexfile).ok();
         if cdb_w.is_none() {
-            eprintln!("Index file {} is not writable.", utils::bold(indexfile));
+            eprintln!(
+                "Index file {} is not writable.",
+                utils::bold(indexfile.to_string_lossy())
+            );
         }
     }
 
@@ -723,11 +726,7 @@ mod tests {
             let mut index = hashed(&data, &IndexFile::new(), &args);
             index.get_mut(&11).unwrap()[0].blake3 = None;
 
-            let path = dir
-                .join("index.cdb")
-                .into_os_string()
-                .into_string()
-                .unwrap();
+            let path = dir.join("index.cdb");
             let (cdb_r, cdb_w) = indexfile_open(&path, &args);
             assert!(cdb_r.is_none());
             let mut cdb_w = cdb_w.unwrap();

@@ -1,7 +1,6 @@
 mod index;
 mod utils;
 use std::collections::HashMap;
-use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -22,7 +21,6 @@ fn main() -> ExitCode {
     }
 
     for directory in args.directories.iter() {
-        let directory = Path::new(directory);
         if !index::scandir_checks(directory, &args) {
             return ExitCode::from(1);
         }
@@ -39,12 +37,8 @@ fn main() -> ExitCode {
     let mut failed = false;
 
     for directory in args.directories.iter() {
-        let directory = if directory.ends_with('/') {
-            directory.to_string()
-        } else {
-            format!("{directory}/")
-        };
-        let directory = Path::new(&directory);
+        // Joining an empty path adds a trailing slash, if there is none yet.
+        let directory = &directory.join("");
         let mut index: index::Index = HashMap::new();
         let mut indexfile: index::IndexFile = HashMap::new();
 

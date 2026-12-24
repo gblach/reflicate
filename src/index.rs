@@ -63,6 +63,11 @@ fn probe_reflinks(file0: &fs::File, file1: &fs::File, args: &utils::Args) -> boo
 
 // NFS and CIFS can reflink but have no O_TMPFILE, so they get named temp files.
 fn probe_directory_named(directory: &Path, args: &utils::Args) -> io::Result<bool> {
+    // Named files would change the directory, so assume that linking works.
+    if args.dry_run {
+        return Ok(true);
+    }
+
     let tmpfile0 = directory.join(utils::temp_filename(".reflicate0."));
     let file0 = fs::OpenOptions::new()
         .read(true)
@@ -625,6 +630,15 @@ mod tests {
             assert!(scandir_checks(dir, &args(&[])));
             assert!(scandir_checks(dir, &args(&["--fast"])));
             assert!(!scandir_checks(dir, &args(&["--hardlinks"])));
+        });
+    }
+
+    #[test]
+    fn dry_run_creates_no_named_temp_files() {
+        with_tmpdir(|dir| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(probe_directory_named(dir, &args(&["--hardlinks"])).is_err());
+            assert!(probe_directory_named(dir, &args(&["--hardlinks", "--dry-run"])).unwrap());
         });
     }
 

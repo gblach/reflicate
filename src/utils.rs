@@ -146,6 +146,23 @@ pub fn layout(path: &Path) -> Option<(u64, u64, usize)> {
     Some((dev, first, breaks + 1))
 }
 
+// Space shared with other files stays in use when this file is relinked. Files whose extents can't
+// be read are assumed to share nothing.
+pub fn unshared_bytes(path: &Path, size: u64) -> u64 {
+    let unshared = || -> io::Result<u64> {
+        let mut bytes = 0;
+        for extent in fiemap::Fiemap::new(fs::File::open(path)?) {
+            let extent = extent?;
+            if !extent.fe_flags.contains(FiemapExtentFlags::SHARED) {
+                bytes += extent.fe_length;
+            }
+        }
+        Ok(bytes)
+    };
+    // Extents are rounded up to whole blocks.
+    unshared().map_or(size, |bytes| bytes.min(size))
+}
+
 pub fn already_linked(src: &Path, dest: &Path, args: &Args) -> bool {
     let src_metadata = match src.metadata() {
         Ok(m) => m,

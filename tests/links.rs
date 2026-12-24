@@ -2,6 +2,7 @@
 // them, point REFLICATE_TEST_DIR at a directory on XFS or btrfs:
 // REFLICATE_TEST_DIR=/mnt/test cargo test --test links -- --ignored
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -133,4 +134,55 @@ fn dedupe_works_on_read_only_files() {
     assert!(output.contains("17.0 MiB saved"), "{output}");
     assert_eq!(extents(&a), extents(&b));
     remove_files(&a);
+}
+
+fn clone_file(src: &Path, dest: &Path) {
+    let status = Command::new("cp")
+        .arg("--reflink=always")
+        .args([src, dest])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "needs REFLICATE_TEST_DIR on XFS or btrfs"]
+fn extents_shared_with_other_files_are_not_saved() {
+    let base = std::env::var_os("REFLICATE_TEST_DIR").expect("REFLICATE_TEST_DIR is not set");
+    let directory = Path::new(&base).join(format!("reflicate-shared-{}", std::process::id()));
+    let scanned = directory.join("scanned");
+    fs::create_dir_all(&scanned).unwrap();
+    // Either file may become the source, so both share their first 16 MiB with an outside file.
+    let bytes = data(1);
+    let (head, tail) = bytes.split_at(16 << 20);
+    for name in ["a", "b"] {
+        let path = scanned.join(name);
+        fs::write(&path, head).unwrap();
+        clone_file(&path, &directory.join(name));
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(tail).unwrap();
+        fs::hard_link(&path, scanned.join(format!("{name}2"))).unwrap();
+    }
+
+    let dry_run = reflicate(&scanned, &["--dry-run"]);
+    assert!(dry_run.contains("1.0 MiB would save"), "{dry_run}");
+    let real_run = reflicate(&scanned, &[]);
+    assert!(real_run.contains("1.0 MiB saved"), "{real_run}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+#[ignore = "needs REFLICATE_TEST_DIR on XFS or btrfs"]
+fn extents_shared_within_the_group_are_saved_once() {
+    let base = std::env::var_os("REFLICATE_TEST_DIR").expect("REFLICATE_TEST_DIR is not set");
+    let directory = Path::new(&base).join(format!("reflicate-clones-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    for (name, clone) in [("a", "a2"), ("b", "b2")] {
+        fs::write(directory.join(name), data(1)).unwrap();
+        clone_file(&directory.join(name), &directory.join(clone));
+    }
+
+    let output = reflicate(&directory, &[]);
+    assert!(output.contains("\n17.0 MiB saved"), "{output}");
+    fs::remove_dir_all(&directory).unwrap();
 }

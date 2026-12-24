@@ -19,6 +19,7 @@ pub struct IdxRecord {
     mtime: i128,
     ctime: i128,
     inode: (u64, u64),
+    nlink: u64,
     blake3: Option<[u8; 32]>,
     xxh3: Option<u128>,
 }
@@ -214,6 +215,7 @@ fn scandir_inner(index: &mut Index, basedir: &Path, directory: &Path, pb: &Progr
                     mtime,
                     ctime,
                     inode: (submetadata.dev(), submetadata.ino()),
+                    nlink: submetadata.nlink(),
                     blake3: None,
                     xxh3: None,
                 };
@@ -388,6 +390,7 @@ fn choose_source(layouts: &[Option<(u64, u64, usize)>]) -> Option<usize> {
 fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args) -> (u64, bool) {
     let mut saved_bytes = 0;
     let mut failed = false;
+    let mut linked_names: HashMap<(u64, u64), u64> = HashMap::new();
 
     let layouts: Vec<_> = linkindex
         .iter()
@@ -404,18 +407,33 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
         let mut dest = PathBuf::from(directory);
         dest.push(&linkindex[i].path);
 
+        let record = &linkindex[i];
+        let names = linked_names.get(&record.inode).copied().unwrap_or(0);
+        // A reflink changes the inode, so all its names are already done. already_linked can't tell
+        // in a dry run, because nothing has changed.
+        if names > 0 && !args.hardlinks {
+            continue;
+        }
+
         if !utils::already_linked(&src, &dest, args) {
+            // An inode replaced by a hardlink is freed only when its last name is gone.
+            let freed = if args.hardlinks && names + 1 < record.nlink {
+                0
+            } else {
+                utils::unshared_bytes(&dest, record.size)
+            };
             match utils::make_link(&src, &dest, args) {
                 Ok(()) => {
-                    saved_bytes += linkindex[0].size;
+                    saved_bytes += freed;
+                    linked_names.insert(record.inode, names + 1);
 
                     if !args.quiet {
                         println!(
                             "{}{} => {} [{}]",
                             directory.to_string_lossy(),
                             utils::bold(linkindex[0].path.to_string_lossy()),
-                            utils::bold(linkindex[i].path.to_string_lossy()),
-                            utils::size_to_string(linkindex[0].size)
+                            utils::bold(record.path.to_string_lossy()),
+                            utils::size_to_string(freed)
                         );
                     }
                 }
@@ -433,7 +451,7 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
 
     // Linking changes ctime (and mtime for hardlinks), also of files sharing an inode with the
     // linked ones, so refresh the whole group to keep the index from forcing a rehash.
-    if saved_bytes > 0 && !args.dry_run {
+    if !linked_names.is_empty() && !args.dry_run {
         for record in linkindex.iter_mut() {
             if let Ok(metadata) = directory.join(&record.path).metadata() {
                 (record.mtime, record.ctime) = file_times(&metadata);
@@ -639,6 +657,30 @@ mod tests {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
             assert!(probe_directory_named(dir, &args(&["--hardlinks"])).is_err());
             assert!(probe_directory_named(dir, &args(&["--hardlinks", "--dry-run"])).unwrap());
+        });
+    }
+
+    #[test]
+    fn hardlinks_save_space_only_when_the_last_name_is_replaced() {
+        with_tmpdir(|dir| {
+            let scanned = dir.join("scanned");
+            fs::create_dir(&scanned).unwrap();
+            // Either file of a pair may become the source, so both have the same kind of links.
+            for (name, data, link) in [
+                ("a", "same", "a2"),
+                ("b", "same", "b2"),
+                ("c", "diff", "../c2"),
+                ("d", "diff", "../d2"),
+            ] {
+                fs::write(scanned.join(name), data).unwrap();
+                fs::hard_link(scanned.join(name), scanned.join(link)).unwrap();
+            }
+
+            for flags in [&["-q", "--hardlinks", "-n"][..], &["-q", "--hardlinks"]] {
+                let args = args(flags);
+                let mut index = hashed(&scanned, &IndexFile::new(), &args);
+                assert_eq!(mainloop(&mut index, &scanned, &args), (4, false));
+            }
         });
     }
 

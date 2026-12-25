@@ -409,12 +409,18 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
     let mut failed = false;
     let mut linked_names: HashMap<(u64, u64), u64> = HashMap::new();
 
+    let mut extents: Vec<_> = linkindex
+        .iter()
+        .map(|r| utils::extents(&directory.join(&r.path)).ok())
+        .collect();
     let layouts: Vec<_> = linkindex
         .iter()
-        .map(|r| utils::layout(&directory.join(&r.path)))
+        .zip(&extents)
+        .map(|(r, e)| utils::layout(r.inode.0, e.as_ref()?))
         .collect();
     if let Some(best) = choose_source(&layouts) {
         linkindex.swap(0, best);
+        extents.swap(0, best);
     }
 
     let mut src = PathBuf::from(directory);
@@ -432,7 +438,7 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
             continue;
         }
 
-        if !utils::already_linked(&src, &dest, args) {
+        if !utils::already_linked(&src, &dest, extents[0].as_ref(), extents[i].as_ref(), args) {
             // An inode replaced by a hardlink is freed only when its last name is gone.
             let freed = if args.hardlinks && names + 1 < record.nlink {
                 0

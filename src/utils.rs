@@ -1,5 +1,5 @@
 use argp::FromArgs;
-use fiemap::FiemapExtentFlags;
+use fiemap::{FiemapExtentFlags, FiemapFlags};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -45,6 +45,9 @@ pub struct Args {
     #[argp(positional)]
     pub directories: Vec<PathBuf>,
 }
+
+// Logical offset, physical address and length of each extent.
+pub type Extents = Vec<(u64, u64, u64)>;
 
 #[repr(C)]
 struct FileDedupeRangeInfo {
@@ -115,14 +118,13 @@ pub fn size_to_string(size: u64) -> String {
     }
 }
 
-// Data not yet written to disk has no physical address (fiemap reports 0), so flush it first.
-// Inline data lives in filesystem metadata and can't be shared, so it is reported as an error and
-// the caller skips the file.
-fn extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
+// Data not yet written to disk has no physical address (fiemap reports 0), so ask the kernel
+// to write it first. Inline data lives in filesystem metadata and can't be shared, so it is
+// reported as an error and the caller skips the file.
+pub fn extents(path: &Path) -> io::Result<Extents> {
     let file = fs::File::open(path)?;
-    file.sync_data()?;
     let mut list = Vec::new();
-    for extent in fiemap::Fiemap::new(&file) {
+    for extent in fiemap::Fiemap::with_flags(&file, FiemapFlags::SYNC) {
         let extent = extent?;
         let unusable = FiemapExtentFlags::UNKNOWN | FiemapExtentFlags::DATA_INLINE;
         if extent.fe_flags.intersects(unusable) {
@@ -135,11 +137,9 @@ fn extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
 
 // Fragments count physical breaks, not extents: btrfs splits compressed data into 128 KiB
 // extents that usually lie back to back, so counting extents would penalize compression.
-pub fn layout(path: &Path) -> Option<(u64, u64, usize)> {
-    let dev = path.metadata().ok()?.dev();
-    let list = extents(path).ok()?;
-    let first = list.first()?.1;
-    let breaks = list
+pub fn layout(dev: u64, extents: &Extents) -> Option<(u64, u64, usize)> {
+    let first = extents.first()?.1;
+    let breaks = extents
         .windows(2)
         .filter(|w| w[0].1 + w[0].2 != w[1].1)
         .count();
@@ -165,7 +165,13 @@ pub fn unshared_bytes(path: &Path, size: u64) -> u64 {
     unshared().unwrap_or(size)
 }
 
-pub fn already_linked(src: &Path, dest: &Path, args: &Args) -> bool {
+pub fn already_linked(
+    src: &Path,
+    dest: &Path,
+    src_extents: Option<&Extents>,
+    dest_extents: Option<&Extents>,
+    args: &Args,
+) -> bool {
     let src_metadata = match src.metadata() {
         Ok(m) => m,
         Err(err) => {
@@ -192,8 +198,8 @@ pub fn already_linked(src: &Path, dest: &Path, args: &Args) -> bool {
         return false;
     }
 
-    match (extents(src), extents(dest)) {
-        (Ok(src_extents), Ok(dest_extents)) => src_extents == dest_extents,
+    match (src_extents, dest_extents) {
+        (Some(src_extents), Some(dest_extents)) => src_extents == dest_extents,
         _ => true,
     }
 }

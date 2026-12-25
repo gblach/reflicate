@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use wincode::{SchemaRead, SchemaWrite};
 use xxhash_rust::xxh3;
 
@@ -168,88 +169,101 @@ pub fn scandir(index: &mut Index, basedir: &Path, directory: &Path, args: &utils
 }
 
 fn scandir_inner(index: &mut Index, basedir: &Path, directory: &Path, pb: &ProgressBar) {
-    let metadata = match directory.metadata() {
-        Ok(m) => m,
-        Err(_) => return,
+    let listing = directory
+        .metadata()
+        .and_then(|metadata| Ok((metadata, directory.read_dir()?)));
+
+    let (metadata, iter) = match listing {
+        Ok(l) => l,
+        Err(err) => {
+            pb.suspend(|| eprintln!("Warning: skipping directory {}: {err}", directory.display()));
+            return;
+        }
     };
 
-    if let Ok(iter) = directory.read_dir() {
-        for entry in iter {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("Warning: failed to read directory entry: {err}");
-                    continue;
-                }
-            };
-
-            // The file type usually comes with the directory listing, so symlinks and special
-            // files are skipped without a stat call. It doesn't follow symlinks, nor does
-            // entry.metadata().
-            let file_type = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            if !file_type.is_dir() && !file_type.is_file() {
+    for entry in iter {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("Warning: failed to read directory entry: {err}");
                 continue;
             }
-            let submetadata = match entry.metadata() {
-                Ok(m) => m,
+        };
+
+        // The file type usually comes with the directory listing, so symlinks and special
+        // files are skipped without a stat call. It doesn't follow symlinks, nor does
+        // entry.metadata().
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if !file_type.is_dir() && !file_type.is_file() {
+            continue;
+        }
+        let submetadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+
+        if file_type.is_dir() && metadata.dev() == submetadata.dev() {
+            scandir_inner(index, basedir, &path, pb);
+        } else if file_type.is_file() && submetadata.len() > 0 {
+            let path = match path.strip_prefix(basedir) {
+                Ok(p) => p.to_path_buf(),
                 Err(_) => continue,
             };
-            let path = entry.path();
 
-            if file_type.is_dir() && metadata.dev() == submetadata.dev() {
-                scandir_inner(index, basedir, &path, pb);
-            } else if file_type.is_file() && submetadata.len() > 0 {
-                let path = match path.strip_prefix(basedir) {
-                    Ok(p) => p.to_path_buf(),
-                    Err(_) => continue,
-                };
+            let (mtime, ctime) = file_times(&submetadata);
 
-                let (mtime, ctime) = file_times(&submetadata);
+            let record = IdxRecord {
+                path,
+                size: submetadata.len(),
+                mtime,
+                ctime,
+                inode: (submetadata.dev(), submetadata.ino()),
+                nlink: submetadata.nlink(),
+                blake3: None,
+                xxh3: None,
+            };
 
-                let record = IdxRecord {
-                    path,
-                    size: submetadata.len(),
-                    mtime,
-                    ctime,
-                    inode: (submetadata.dev(), submetadata.ino()),
-                    nlink: submetadata.nlink(),
-                    blake3: None,
-                    xxh3: None,
-                };
-
-                index.entry(record.size).or_default().push(record);
-                pb.inc(1);
-            }
+            index.entry(record.size).or_default().push(record);
+            pb.inc(1);
         }
     }
 }
 
-fn open_file(path: &Path, pb: &ProgressBar) -> Option<fs::File> {
+fn open_file(path: &Path, failed: &AtomicBool, pb: &ProgressBar) -> Option<fs::File> {
     match fs::File::open(path) {
         Ok(f) => Some(f),
         Err(ref err) if err.kind() == ErrorKind::PermissionDenied => None,
         Err(err) => {
+            failed.store(true, Ordering::Relaxed);
             pb.suspend(|| eprintln!("Warning: skipping {}: {err}", path.display()));
             None
         }
     }
 }
 
-fn hash_head(path: &Path, pb: &ProgressBar) -> Option<u128> {
-    let f = open_file(path, pb)?;
+fn hash_head(path: &Path, failed: &AtomicBool, pb: &ProgressBar) -> Option<u128> {
+    let f = open_file(path, failed, pb)?;
     let mut buffer = Vec::with_capacity(HEAD_SIZE as usize);
     if let Err(err) = f.take(HEAD_SIZE).read_to_end(&mut buffer) {
+        failed.store(true, Ordering::Relaxed);
         pb.suspend(|| eprintln!("Warning: failed to read {}: {err}", path.display()));
         return None;
     }
     Some(xxh3::xxh3_128(&buffer))
 }
 
-fn hash_file(record: &mut IdxRecord, path: &Path, args: &utils::Args, pb: &ProgressBar) {
-    let f = match open_file(path, pb) {
+fn hash_file(
+    record: &mut IdxRecord,
+    path: &Path,
+    args: &utils::Args,
+    failed: &AtomicBool,
+    pb: &ProgressBar,
+) {
+    let f = match open_file(path, failed, pb) {
         Some(f) => f,
         None => return,
     };
@@ -262,6 +276,7 @@ fn hash_file(record: &mut IdxRecord, path: &Path, args: &utils::Args, pb: &Progr
         let buffer = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) => {
+                failed.store(true, Ordering::Relaxed);
                 pb.suspend(|| eprintln!("Warning: failed to read {}: {err}", path.display()));
                 return;
             }
@@ -288,7 +303,8 @@ pub fn make_file_hashes(
     directory: &Path,
     indexfile: &IndexFile,
     args: &utils::Args,
-) {
+) -> bool {
+    let failed = AtomicBool::new(false);
     let total = index.values().map(|s| s.len()).sum::<usize>() as u64;
 
     let pb = ProgressBar::new(total);
@@ -341,7 +357,7 @@ pub fn make_file_hashes(
                 .enumerate()
                 .map(|(i, r)| {
                     (first[i] == i)
-                        .then(|| hash_head(&directory.join(&r.path), &pb))
+                        .then(|| hash_head(&directory.join(&r.path), &failed, &pb))
                         .flatten()
                 })
                 .collect();
@@ -356,7 +372,7 @@ pub fn make_file_hashes(
             .zip(needs_hash)
             .for_each(|(record, needed)| {
                 if needed {
-                    hash_file(record, &directory.join(&record.path), args, &pb);
+                    hash_file(record, &directory.join(&record.path), args, &failed, &pb);
                 }
                 pb.inc(1);
             });
@@ -367,6 +383,7 @@ pub fn make_file_hashes(
     });
 
     pb.finish();
+    failed.into_inner()
 }
 
 // Use the file that already shares data with the most others as the source. Otherwise those
@@ -734,6 +751,39 @@ mod tests {
             assert_eq!(record(&index, "data").blake3, hash(&data));
             assert_eq!(record(&index, "other_end").blake3, hash(&other_end));
             assert_eq!(record(&index, "other_start").blake3, None);
+        });
+    }
+
+    #[test]
+    fn read_errors_while_hashing_are_reported() {
+        with_tmpdir(|dir| {
+            let args = args(&["-q"]);
+            let hashing_failed = |size: usize, change: fn(&Path)| {
+                for name in ["a", "b"] {
+                    fs::write(dir.join(name), vec![1; size]).unwrap();
+                }
+                let mut index = Index::new();
+                scandir(&mut index, dir, dir, &args);
+                change(&dir.join("a"));
+                make_file_hashes(&mut index, dir, &IndexFile::new(), &args)
+            };
+
+            // Larger files go through hash_head first.
+            for size in [1, HEAD_SIZE as usize + 1] {
+                assert!(!hashing_failed(size, |_| ()));
+                assert!(hashing_failed(size, |path| fs::remove_file(path).unwrap()));
+                // A directory can be opened like a file, but not read.
+                assert!(hashing_failed(size, |path| {
+                    fs::remove_file(path).unwrap();
+                    fs::create_dir(path).unwrap();
+                }));
+                fs::remove_dir(dir.join("a")).unwrap();
+            }
+
+            // Files without read permission are skipped on purpose.
+            assert!(!hashing_failed(1, |path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            }));
         });
     }
 

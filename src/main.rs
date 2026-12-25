@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         if !args.quiet {
             println!("Computing file hashes ...");
         }
-        index::make_file_hashes(&mut index, directory, &indexfile, &args);
+        failed |= index::make_file_hashes(&mut index, directory, &indexfile, &args);
 
         let (dir_saved, dir_failed) = index::mainloop(&mut index, directory, &args);
         saved_bytes += dir_saved;

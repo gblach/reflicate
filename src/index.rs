@@ -411,12 +411,22 @@ fn make_links(linkindex: &mut [IdxRecord], directory: &Path, args: &utils::Args)
 
     let mut extents: Vec<_> = linkindex
         .iter()
-        .map(|r| utils::extents(&directory.join(&r.path)).ok())
+        .map(|r| {
+            (!args.hardlinks)
+                .then(|| utils::extents(&directory.join(&r.path)).ok())
+                .flatten()
+        })
         .collect();
     let layouts: Vec<_> = linkindex
         .iter()
         .zip(&extents)
-        .map(|(r, e)| utils::layout(r.inode.0, e.as_ref()?))
+        .map(|(r, e)| {
+            if args.hardlinks {
+                // Names of one inode share its data, so the inode with the most names is kept.
+                return Some((r.inode.0, r.inode.1, 1));
+            }
+            utils::layout(r.inode.0, e.as_ref()?)
+        })
         .collect();
     if let Some(best) = choose_source(&layouts) {
         linkindex.swap(0, best);
@@ -710,6 +720,25 @@ mod tests {
                 let mut index = hashed(&scanned, &IndexFile::new(), &args);
                 assert_eq!(mainloop(&mut index, &scanned, &args), (4, false));
             }
+        });
+    }
+
+    #[test]
+    fn hardlinks_keep_the_inode_with_the_most_names() {
+        with_tmpdir(|dir| {
+            fs::write(dir.join("a"), "same").unwrap();
+            fs::write(dir.join("b"), "same").unwrap();
+            fs::hard_link(dir.join("b"), dir.join("b2")).unwrap();
+            let args = args(&["-q", "--hardlinks"]);
+            let mut index = hashed(dir, &IndexFile::new(), &args);
+            let group = index.get_mut(&4).unwrap();
+            group.sort_by(|x, y| x.path.cmp(&y.path));
+            let inode = |name: &str| dir.join(name).metadata().unwrap().ino();
+            let kept = inode("b");
+
+            assert_eq!(make_links(group, dir, &args), (4, false));
+
+            assert_eq!(["a", "b", "b2"].map(inode), [kept; 3]);
         });
     }
 

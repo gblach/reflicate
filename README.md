@@ -51,8 +51,10 @@ Hardlinks differ from reflinks in two ways:
 
 ### Indexfile
 
-**Reflicate** stores four values in the indexfile: file paths, file sizes, modification times, and blake3 hashes.
-On subsequent runs, it computes hashes only for files that have different size or modification time.
+**Reflicate** stores five values in the indexfile: file paths, file sizes, modification times,
+change times, and blake3 hashes.
+On subsequent runs, it computes hashes only for files that have different size, modification time,
+or change time.
 This means the program can run faster when indexfile is used.
 
 Internally indexfile is combination of CDB (constant database) and bincode.

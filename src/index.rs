@@ -529,6 +529,15 @@ pub fn indexfile_open(
     (cdb_r, cdb_w)
 }
 
+// The default limit of 4 MiB is too small for a directory with more than 37449 files. 2 GiB is
+// enough for about 19 million. Without a limit a corrupted length could crash the program by
+// asking for too much memory.
+fn indexfile_config() -> impl wincode::config::Config {
+    wincode::config::Configuration::default()
+        .with_varint_encoding()
+        .with_preallocation_size_limit::<{ 2 << 30 }>()
+}
+
 pub fn indexfile_get(cdb_r: &cdb2::CDB, directory: &Path) -> IndexFile {
     let directory = match directory.canonicalize() {
         Ok(p) => p.into_os_string().into_vec(),
@@ -542,7 +551,7 @@ pub fn indexfile_get(cdb_r: &cdb2::CDB, directory: &Path) -> IndexFile {
             Ok(bincode_data) => {
                 match wincode::config::deserialize::<IndexFile, _>(
                     &bincode_data,
-                    wincode::config::Configuration::default().with_varint_encoding(),
+                    indexfile_config(),
                 ) {
                     Ok(decoded) => return decoded,
                     Err(_) => {
@@ -583,10 +592,7 @@ pub fn indexfile_set(cdb_w: &mut cdb2::CDBWriter, directory: &Path, index: &Inde
         }
     };
 
-    let bincode_data = match wincode::config::serialize(
-        &indexfile,
-        wincode::config::Configuration::default().with_varint_encoding(),
-    ) {
+    let bincode_data = match wincode::config::serialize(&indexfile, indexfile_config()) {
         Ok(d) => d,
         Err(err) => {
             eprintln!("Warning: failed to serialize index: {err}");
@@ -801,6 +807,32 @@ mod tests {
                 );
             }
             assert!(indexfile_get(&cdb_r, dir).is_empty());
+        });
+    }
+
+    #[test]
+    fn index_file_holds_many_files() {
+        with_tmpdir(|dir| {
+            let args = args(&["-q"]);
+            let records = (0..100_000).map(|i| IdxRecord {
+                path: PathBuf::from(i.to_string()),
+                size: 1,
+                mtime: 0,
+                ctime: 0,
+                inode: (0, i),
+                nlink: 1,
+                blake3: Some([0; 32]),
+                xxh3: None,
+            });
+            let index = Index::from([(1, records.collect())]);
+
+            let path = dir.join("index.cdb");
+            let mut cdb_w = indexfile_open(&path, &args).1.unwrap();
+            indexfile_set(&mut cdb_w, dir, &index);
+            cdb_w.finish().unwrap();
+
+            let cdb_r = indexfile_open(&path, &args).0.unwrap();
+            assert_eq!(indexfile_get(&cdb_r, dir).len(), 100_000);
         });
     }
 

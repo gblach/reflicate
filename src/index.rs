@@ -1,7 +1,6 @@
 use super::utils;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
@@ -27,7 +26,7 @@ pub struct IdxRecord {
 pub type SubIndex = Vec<IdxRecord>;
 pub type Index = HashMap<u64, SubIndex>;
 
-#[derive(Serialize, Deserialize, SchemaRead, SchemaWrite, Debug)]
+#[derive(SchemaRead, SchemaWrite, Debug)]
 pub struct IdxFileRecord {
     size: u64,
     mtime: i128,
